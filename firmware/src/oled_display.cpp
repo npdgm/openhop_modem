@@ -1,6 +1,6 @@
 // =============================================================
 // oled_display.cpp — I2C OLED status display
-// Heltec V3-class boards use SSD1306; Station G2 uses SH1106.
+// Heltec V3-class boards use SSD1306; Station G2/G3 use SH1106.
 // The board config provides I2C pins, optional VEXT rail, and reset line.
 // =============================================================
 #include "oled_display.h"
@@ -44,7 +44,7 @@ void OledDisplay::begin() {
     _display = new OledDriver(128, 64, &Wire, BOARD.pin_i2c_oled_rst);
 
     // 5. Start display.
-#if defined(BOARD_STATION_G2)
+#if defined(BOARD_STATION_G2) || defined(BOARD_STATION_G3)
     if (_display->begin(DISPLAY_ADDRESS, true)) {
         _ready = true;
 
@@ -321,7 +321,7 @@ void OledDisplay::clear() {
 
 void OledDisplay::turnOff() {
     if (!_ready) return;
-#if defined(BOARD_STATION_G2)
+#if defined(BOARD_STATION_G2) || defined(BOARD_STATION_G3)
     _display->oled_command(SH110X_DISPLAYOFF);
 #else
     _display->ssd1306_command(SSD1306_DISPLAYOFF);
@@ -330,7 +330,7 @@ void OledDisplay::turnOff() {
 
 void OledDisplay::turnOn() {
     if (!_ready) return;
-#if defined(BOARD_STATION_G2)
+#if defined(BOARD_STATION_G2) || defined(BOARD_STATION_G3)
     _display->oled_command(SH110X_DISPLAYON);
 #else
     _display->ssd1306_command(SSD1306_DISPLAYON);
