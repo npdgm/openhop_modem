@@ -1,5 +1,5 @@
 // =============================================================
-// main.cpp — openHop Modem (pymc_modem) firmware
+// main.cpp — openHop Modem firmware
 // Serial + Wi-Fi/TCP + Ethernet/TCP bridge to SX1262 for openHop Core on RPi.
 //
 // Supported boards: see README.md and firmware/include/boards/.
@@ -12,11 +12,13 @@
 #include <SPI.h>
 #include <RadioLib.h>
 #include <stdarg.h>
+#include "legacy_rak4631_build_flags.h"
 #include "protocol.h"
 #include "board_config.h"
 #include "frame_parser.h"
 #include "compat.h"
 #include "rf_frontend.h"
+#include "station_g3_power.h"
 #if defined(BOARD_HELTEC_T114)
 #  include "node_state.h"
 #endif
@@ -47,18 +49,18 @@
 // nRF52 builds exclude the ESP32 Wi-Fi/OTA/display managers via
 // platformio.ini's build_src_filter. Most nRF52 targets are
 // USB/UART-only; RAK4631 enables a separate W5100S Ethernet TCP
-// transport under PYMC_ETHERNET_W5100S. Provide drop-in stub
+// transport under OPENHOP_ETHERNET_W5100S. Provide drop-in stub
 // namespaces for the rest so call sites compile unchanged.
 #include <IPAddress.h>
-#if defined(PYMC_ETHERNET_W5100S)
-#  ifndef PYMC_ETH_TCP_PORT
-#    define PYMC_ETH_TCP_PORT 5055
+#if defined(OPENHOP_ETHERNET_W5100S)
+#  ifndef OPENHOP_ETH_TCP_PORT
+#    define OPENHOP_ETH_TCP_PORT 5055
 #  endif
-#  ifndef PYMC_ETH_TOKEN
-#    define PYMC_ETH_TOKEN ""
+#  ifndef OPENHOP_ETH_TOKEN
+#    define OPENHOP_ETH_TOKEN ""
 #  endif
-#  ifndef PYMC_ETH_HOSTNAME
-#    define PYMC_ETH_HOSTNAME "pymc-rak4631-eth"
+#  ifndef OPENHOP_ETH_HOSTNAME
+#    define OPENHOP_ETH_HOSTNAME "openhop-rak4631-eth"
 #  endif
 #endif
 namespace WifiManager {
@@ -89,8 +91,8 @@ namespace WifiManager {
     inline void  applyWifiAntennaSwitch() {}
     inline const char* getSSID()     { return "---"; }
     inline const char* getIPString() { return "---"; }
-#if defined(PYMC_ETHERNET_W5100S)
-    inline const char* getHostname() { return PYMC_ETH_HOSTNAME; }
+#if defined(OPENHOP_ETHERNET_W5100S)
+    inline const char* getHostname() { return OPENHOP_ETH_HOSTNAME; }
 #else
     inline const char* getHostname() { return "---"; }
 #endif
@@ -98,10 +100,10 @@ namespace WifiManager {
     inline const Config& getConfig() {
         static Config c = []() {
             Config cfg;
-#if defined(PYMC_ETHERNET_W5100S)
-            cfg.hostname = PYMC_ETH_HOSTNAME;
-            cfg.tcpToken = PYMC_ETH_TOKEN;
-            cfg.tcpPort = PYMC_ETH_TCP_PORT;
+#if defined(OPENHOP_ETHERNET_W5100S)
+            cfg.hostname = OPENHOP_ETH_HOSTNAME;
+            cfg.tcpToken = OPENHOP_ETH_TOKEN;
+            cfg.tcpPort = OPENHOP_ETH_TCP_PORT;
 #endif
             return cfg;
         }();
@@ -110,7 +112,7 @@ namespace WifiManager {
     inline void  saveConfig(const Config&) {}
     inline void  factoryReset()      {}
 }
-#if defined(PYMC_ETHERNET_W5100S)
+#if defined(OPENHOP_ETHERNET_W5100S)
 #  include "w5100s_ethernet_transport.h"
 #else
 namespace TCPServer {
@@ -127,7 +129,7 @@ namespace OTAManager {
     inline void loop() {}
     inline void notifyValidFrame() {}
 }
-#if !defined(PYMC_ETHERNET_W5100S)
+#if !defined(OPENHOP_ETHERNET_W5100S)
 namespace EthernetManager {
     inline void begin(const char* = nullptr,
                       bool = false,
@@ -167,8 +169,8 @@ static _WiFiStub WiFi;
 
 // ─── Version ─────────────────────────────────────────────────
 // Base version is shared by every board; the board's fw_suffix
-// distinguishes one binary from another (e.g. "v1.0.1-ikoka").
-#define FW_VERSION_BASE "v1.0.1"
+// distinguishes one binary from another (e.g. "v1.1.0-ikoka").
+#define FW_VERSION_BASE "v1.1.0"
 static String fwVersion;   // populated in setup()
 
 // ─── Task watchdog — self-heal on loop() hang ───────────────
@@ -178,9 +180,21 @@ static String fwVersion;   // populated in setup()
 static constexpr uint32_t LOOP_WDT_TIMEOUT_S = 30;
 
 // ─── Hardware setup ──────────────────────────────────────────
-class PymcSX1262 : public SX1262 {
+class OpenHopSX1262 : public SX1262 {
 public:
     using SX1262::SX1262;
+
+    int16_t startReceive() override {
+        // RadioLib's default RX IRQ set omits PREAMBLE_DETECTED. The passive
+        // reception guard needs that flag latched before HEADER_VALID so a
+        // TX/CAD request cannot abort a frame during its preamble.
+        return SX1262::startReceive(
+            RADIOLIB_SX126X_RX_TIMEOUT_INF,
+            RADIOLIB_IRQ_RX_DEFAULT_FLAGS |
+                (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED),
+            RADIOLIB_IRQ_RX_DEFAULT_MASK,
+            0);
+    }
 
     int16_t applyRegisterPatch08B5() {
         uint8_t value = 0;
@@ -194,18 +208,19 @@ public:
 // SX1262 / E22P pin map comes from BOARD (see boards/<name>.h).
 #if defined(BOARD_PHOTON_1W_XIAO_ESP32C6)
 static SPIClass loraSpi(0);
-PymcSX1262 radio = new Module(BOARD.pin_lora_nss, BOARD.pin_lora_dio1,
+OpenHopSX1262 radio = new Module(BOARD.pin_lora_nss, BOARD.pin_lora_dio1,
                               BOARD.pin_lora_rst, BOARD.pin_lora_busy,
                               loraSpi);
-#elif defined(BOARD_RAK4631_WISMESH_ETH)
-// Global SPI is reserved for the RAK13800/W5100S IO-slot bus. The RAK4631
-// internal SX1262 uses a separate nRF52 SPIM instance on P1.11/P1.13/P1.12.
+#elif defined(BOARD_RAK4631_WISMESH_ETH) || defined(BOARD_RAK4631_USB)
+// The RAK4631 internal SX1262 uses its own nRF52 SPIM instance on
+// P1.11/P1.13/P1.12. On the Ethernet variant this also keeps global SPI free
+// for RAK13800/W5100S; the USB-only variant retains the proven radio path.
 static SPIClass loraSpi(NRF_SPIM2, 45, 43, 44);  // MISO, SCK, MOSI
-PymcSX1262 radio = new Module(BOARD.pin_lora_nss, BOARD.pin_lora_dio1,
+OpenHopSX1262 radio = new Module(BOARD.pin_lora_nss, BOARD.pin_lora_dio1,
                               BOARD.pin_lora_rst, BOARD.pin_lora_busy,
                               loraSpi);
 #else
-PymcSX1262 radio = new Module(BOARD.pin_lora_nss, BOARD.pin_lora_dio1,
+OpenHopSX1262 radio = new Module(BOARD.pin_lora_nss, BOARD.pin_lora_dio1,
                               BOARD.pin_lora_rst, BOARD.pin_lora_busy);
 #endif
 
@@ -254,10 +269,70 @@ static uint32_t lastAgcResetMs   = 0;
 // When cadCustom == false we call scanChannel() with RadioLib's defaults;
 // host can override by programming peak/min/symbols/exit_mode.
 static bool    cadCustom   = false;
-static uint8_t cadSymNum   = 0x01;  // RADIOLIB_SX126X_CAD_ON_2_SYMB — matches pymc_core
-static uint8_t cadDetPeak  = 22;    // pymc_core default for SF7-SF8
+static uint8_t cadSymNum   = 0x01;  // RADIOLIB_SX126X_CAD_ON_2_SYMB — matches openHop Core
+static uint8_t cadDetPeak  = 22;    // openHop Core default for SF7-SF8
 static uint8_t cadDetMin   = 10;    // AN1200.48 recommendation
 static uint8_t cadExitMode = 0x00;  // RADIOLIB_SX126X_CAD_GOTO_STDBY
+
+// ─── Reception-in-progress guard ─────────────────────────────
+// PREAMBLE_DETECTED / HEADER_VALID latch in the chip's IRQ status while a
+// frame is being received (DIO1 only fires on terminal IRQs, so the flags
+// stay readable here; readData() clears them once the frame completes).
+// Lets the TX path defer to an ongoing reception instead of aborting it —
+// CAD cannot do that: startChannelScan() drops to standby first, and its
+// 2-symbol scan is unreliable mid-payload anyway. Parity with MeshCore
+// CustomSX1262::isReceiving(). The millis bound keeps stale flags — a
+// reception the RX path never got to consume — from wedging TX forever,
+// like MeshCore's _maxPayloadMillis.
+static uint32_t rxActivityAt = 0;
+static bool     rxHeaderSeen = false;
+
+// True while the chip reports a reception in progress. The live IRQ flags
+// are the source of truth (MeshCore CustomSX1262::isReceiving), and each
+// stage carries its own staleness bound so a stray flag cannot hold TX off:
+// a lone preamble must turn into a valid header within about one preamble +
+// header airtime, a valid header into a frame within a worst-case payload
+// airtime.
+static bool isReceivingPacket() {
+    uint32_t irq = radio.getIrqFlags();
+    bool header   = (irq & RADIOLIB_SX126X_IRQ_HEADER_VALID) != 0;
+    bool preamble = (irq & RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED) != 0;
+    uint32_t now = millis();
+
+    if (!header && rxHeaderSeen) {
+        // The header flag went away without us clearing it: the frame ended
+        // or was aborted, and the state must follow the chip.
+        rxActivityAt = 0;
+        rxHeaderSeen = false;
+        return false;
+    }
+    if (header) {
+        if (!rxHeaderSeen) { rxHeaderSeen = true; rxActivityAt = now; }
+        // Worst-case airtime of a max-size frame at current settings, padded 50%.
+        uint32_t maxMs = (uint32_t)(radio.getTimeOnAir(MAX_LORA_PAYLOAD) / 1000) * 3 / 2 + 100;
+        if (now - rxActivityAt > maxMs) {
+            radio.clearIrqFlags(RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED |
+                                RADIOLIB_SX126X_IRQ_HEADER_VALID);
+            rxActivityAt = 0;
+            rxHeaderSeen = false;
+            return false;
+        }
+        return true;
+    }
+    if (preamble) {
+        if (rxActivityAt == 0) rxActivityAt = now;
+        uint32_t preMs = (uint32_t)(radio.getTimeOnAir(1) / 1000) * 3 / 2 + 100;
+        if (now - rxActivityAt > preMs) {
+            radio.clearIrqFlags(RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED);
+            rxActivityAt = 0;
+            return false;
+        }
+        return true;
+    }
+    rxActivityAt = 0;
+    rxHeaderSeen = false;
+    return false;
+}
 
 // ─── Transport state ─────────────────────────────────────────
 static FrameParser serialParser;
@@ -403,6 +478,14 @@ Snapshot capture() {
         snap.batteryChargeRatePctPerHourValid = readBatteryChargeRatePctPerHour(
             snap.batteryChargeRatePctPerHour);
     }
+    StationG3Power::Snapshot power = StationG3Power::snapshot();
+    snap.stationG3PowerMonitorAvailable = power.available;
+    snap.stationG3PowerValid = power.valid;
+    snap.stationG3InputVoltageV = power.inputVoltageV;
+    snap.stationG3CurrentMa = power.currentMa;
+    snap.stationG3PowerW = power.powerW;
+    snap.stationG3MinimumInputVoltageV = power.minimumInputVoltageV;
+    snap.stationG3MaximumCurrentMa = power.maximumCurrentMa;
     return snap;
 }
 }
@@ -772,8 +855,8 @@ bool applyConfig(const RadioConfig& cfg) {
     radio.setCRC(1);
     radio.invertIQ(false);
 
-    // Auto-LDRO mirrors pymc_core sx1262_wrapper.py — without this,
-    // SF11/SF12 presets are modulation-incompatible with pymc_core.
+    // Auto-LDRO mirrors openHop Core sx1262_wrapper.py — without this,
+    // SF11/SF12 presets are modulation-incompatible with openHop Core.
     radio.autoLDRO();
 
     // Push the live config to the TFT cache so the next status
@@ -868,30 +951,48 @@ void processHostCommand(uint8_t cmd, const uint8_t* payload, uint16_t len,
             sendError(ERR_PAYLOAD_TOO_BIG, src);
             break;
         }
+        // Reception guard, independent of auto-CAD: a frame being received
+        // is authoritative — refuse rather than trample it. The radio stays
+        // untouched (standby or startReceive() here would abort the frame);
+        // its terminal IRQ delivers it to the host, and the host retries the
+        // TX within its LBT budget on ERR_CHANNEL_BUSY.
+        if (isReceivingPacket()) {
+            sendError(ERR_CHANNEL_BUSY, src);
+            break;
+        }
         // v0.5.7: non-blocking TX with our own timeout.
         // The previous radio.transmit() was synchronous and could wait
         // indefinitely when SX1262 lost the TX_DONE IRQ (observed after CAD
         // timeouts), which in turn blocked loop() long enough for the 30 s
         // task watchdog to reboot the firmware every minute.
         isTxActive = true;
-        radio.standby();
-        delay(1);
 
         // ─── Auto-CAD before TX (when enabled by controller) ──
         // Up to CAD_AUTO_RETRIES of CAD-with-backoff. If the
         // channel is busy after every retry, we bail with
         // ERR_CHANNEL_BUSY instead of trampling a neighbour.
         // Local decision (lowest latency vs P4-managed equivalent).
+        // All channel checks run BEFORE the standby that stages the
+        // TX: standby() aborts an in-progress reception, so the old
+        // order destroyed the very reception it was about to probe.
         if (autoCadEnabled) {
             // 2 retries (3 scans total) + tightened jitter caps
-            // worst-case main-loop blocking around ~450 ms (was ~1 s
-            // before). Important because the loop also drains the
-            // UART RX ring — at 921600 baud the controller can push
+            // worst-case main-loop blocking around ~750 ms.
+            // Important because the loop also drains the UART RX
+            // ring — at 921600 baud the controller can push
             // ~46 KB/s and our SERIAL_BUFFER_SIZE is 512 B.
             constexpr uint8_t  CAD_AUTO_RETRIES   = 2;
             constexpr uint32_t CAD_TIMEOUT_MS     = 200;   // worst-case SF12 ≈ 100 ms
             bool channel_clear = false;
+            bool reception_busy = false;
             for (uint8_t attempt = 0; attempt < CAD_AUTO_RETRIES; attempt++) {
+                // Passive guard first: a latched in-progress reception
+                // is authoritative — return busy without a scan, standby,
+                // or RX restart that would abort/discard the frame.
+                if (isReceivingPacket()) {
+                    reception_busy = true;
+                    break;
+                }
                 ChannelScanConfig_t cfg = {};
                 cfg.cad.symNum    = cadSymNum;
                 cfg.cad.detPeak   = cadDetPeak;
@@ -900,19 +1001,41 @@ void processHostCommand(uint8_t cmd, const uint8_t* payload, uint16_t len,
                 cfg.cad.irqFlags  = RADIOLIB_IRQ_CAD_DEFAULT_FLAGS;
                 cfg.cad.irqMask   = RADIOLIB_IRQ_CAD_DEFAULT_MASK;
                 dio1Flag = false;
-                if (radio.startChannelScan(cfg) != RADIOLIB_ERR_NONE) break;
+                if (radio.startChannelScan(cfg) != RADIOLIB_ERR_NONE) {
+                    dio1Flag = false;
+                    break;
+                }
                 uint32_t cad_t0 = millis();
-                while (!dio1Flag && (millis() - cad_t0) < CAD_TIMEOUT_MS) {
+                uint16_t irq = 0;
+                while ((millis() - cad_t0) < CAD_TIMEOUT_MS) {
+                    irq = radio.getIrqFlags();
+                    if (irq & RADIOLIB_SX126X_IRQ_CAD_DONE) break;
                     compatWdtReset();
                     delay(2);
                 }
-                uint16_t irq = radio.getIrqFlags();
-                radio.clearIrqFlags(RADIOLIB_IRQ_CAD_DEFAULT_FLAGS);
+                radio.clearIrqFlags(RADIOLIB_SX126X_IRQ_CAD_DONE |
+                                    RADIOLIB_SX126X_IRQ_CAD_DETECTED);
+                dio1Flag = false;
+                // A stale RX_DONE software flag must never count as CAD
+                // completion. Only the chip's CAD_DONE flag proves the scan
+                // finished and makes a clear/busy verdict meaningful.
+                if (!(irq & RADIOLIB_SX126X_IRQ_CAD_DONE)) break;
                 bool busy = (irq & RADIOLIB_SX126X_IRQ_CAD_DETECTED) != 0;
                 if (!busy) { channel_clear = true; break; }
-                // Random backoff 50-200 ms to prevent step-locking
-                // with another sector that retried at the same time.
-                delay(20 + (millis() & 0x1F));
+                // Random backoff 50-200 ms to prevent step-locking with
+                // another sector that retried at the same time. (The old
+                // delay(20 + (millis() & 0x1F)) waited 20-51 ms despite
+                // its comment; micros() is the jitter source because
+                // Arduino random() is unseeded — and identical — on the
+                // nRF52 targets.)
+                delay(50 + (micros() % 150));
+            }
+            // The passive guard already answered without changing radio
+            // state; leave RX and its terminal IRQ untouched for loop().
+            if (reception_busy) {
+                isTxActive = false;
+                sendError(ERR_CHANNEL_BUSY, src);
+                break;
             }
             if (!channel_clear) {
                 LOG_R_WARN("auto-CAD: channel busy after retries, abort TX");
@@ -922,6 +1045,9 @@ void processHostCommand(uint8_t cmd, const uint8_t* payload, uint16_t len,
                 break;
             }
         }
+
+        radio.standby();
+        delay(1);
 
         // If the operator enabled the V4.3 external RX LNA, it must be
         // treated as an RX-only state. Restore CTX HIGH before TX so the
@@ -991,6 +1117,15 @@ void processHostCommand(uint8_t cmd, const uint8_t* payload, uint16_t len,
     }
 
     case CMD_CAD_REQUEST: {
+        // Passive guard first: a reception in progress IS a busy verdict,
+        // and the standby below would abort the very frame this request is
+        // probing for. Answer busy without touching the radio — the frame's
+        // terminal IRQ will deliver it to the host.
+        if (isReceivingPacket()) {
+            uint8_t result[1] = {1};
+            sendFrame(CMD_CAD_RESP, result, 1, src);
+            break;
+        }
         // v0.5.8: non-blocking CAD with our own timeout.
         // The previous radio.scanChannel() was synchronous and would block
         // until CAD_DONE IRQ arrived. When SX1262 dropped that IRQ (first
@@ -1021,6 +1156,7 @@ void processHostCommand(uint8_t cmd, const uint8_t* payload, uint16_t len,
         }
 
         if (state != RADIOLIB_ERR_NONE) {
+            dio1Flag = false;
             sendError(ERR_CAD_FAILED, src);
             startReceive();
             break;
@@ -1029,12 +1165,15 @@ void processHostCommand(uint8_t cmd, const uint8_t* payload, uint16_t len,
         // 500 ms easily covers a legitimate CAD scan at any SF+symNum we use.
         const uint32_t CAD_TIMEOUT_MS = 500;
         uint32_t cadStart = millis();
-        while (!dio1Flag && (millis() - cadStart) < CAD_TIMEOUT_MS) {
+        uint16_t cadIrq = 0;
+        while ((millis() - cadStart) < CAD_TIMEOUT_MS) {
+            cadIrq = radio.getIrqFlags();
+            if (cadIrq & RADIOLIB_SX126X_IRQ_CAD_DONE) break;
             compatWdtReset();
             delay(1);
         }
 
-        if (!dio1Flag) {
+        if (!(cadIrq & RADIOLIB_SX126X_IRQ_CAD_DONE)) {
             // CAD_DONE never fired — treat as failure and clean up the chip
             // before the next request. Don't block the repeater's LBT
             // forever; reporting failure lets the host decide.
@@ -1042,24 +1181,23 @@ void processHostCommand(uint8_t cmd, const uint8_t* payload, uint16_t len,
             radio.standby();
             delay(5);
             applyConfig(currentConfig);
+            dio1Flag = false;
             sendError(ERR_CAD_FAILED, src);
             startReceive();
             break;
         }
 
-        int scanResult = radio.getChannelScanResult();
+        radio.clearIrqFlags(RADIOLIB_SX126X_IRQ_CAD_DONE |
+                            RADIOLIB_SX126X_IRQ_CAD_DETECTED);
         dio1Flag = false;
         uint8_t result[1];
-        if (scanResult == RADIOLIB_LORA_DETECTED) {
-            result[0] = 1;
-        } else if (scanResult == RADIOLIB_CHANNEL_FREE) {
-            result[0] = 0;
-        } else {
-            sendError(ERR_CAD_FAILED, src);
-            startReceive();
-            break;
-        }
+        result[0] = (cadIrq & RADIOLIB_SX126X_IRQ_CAD_DETECTED) ? 1 : 0;
         sendFrame(CMD_CAD_RESP, result, 1, src);
+        // Back to RX right away: the scan parked the radio in standby, and
+        // the host probes every ~200 ms for its whole LBT budget — without
+        // this the modem is deaf between probes, so it can neither receive
+        // the traffic it is deferring to nor arm the passive guard above.
+        startReceive();
         break;
     }
 
@@ -1237,6 +1375,7 @@ void processHostCommand(uint8_t cmd, const uint8_t* payload, uint16_t len,
         break;
     }
     case CMD_RADIO_STANDBY: {
+        RFFrontEnd::prepareStandby();
         radio.standby();
         radioStandby = true;
         oled.setStandby(true);
@@ -1442,6 +1581,7 @@ void setup() {
     // proceeds in the background. We just record when it went up;
     // the wait-until-elapsed happens at the end of setup().
     oled.begin();
+    StationG3Power::begin();
 #if defined(BOARD_HELTEC_T114)
     // Push restored state onto the OLED before showSplash so the
     // boot screen already has the right name + standby tag.
@@ -1464,7 +1604,7 @@ void setup() {
     // ─── SX1262 init (skipped when board has no LoRa hardware) ──
     // ESP32-P4-NANO ships without a LoRa front end on day one — the
     // module is added later. Until then BOARD.has_lora_radio == false
-    // and the firmware runs as a plain pymc_repeater bridge over
+    // and the firmware runs as a plain openHop Repeater bridge over
     // Wi-Fi / Ethernet, returning ERR_NO_RADIO for radio commands so
     // the host can still probe the modem.
     if (BOARD.has_lora_radio) {
@@ -1491,7 +1631,7 @@ void setup() {
             // nRF52 BSP: SPI peripheral has fixed pins on its selected
             // instance. RAK4631 WisMesh uses a dedicated LoRa SPI instance;
             // global SPI remains the W5100S Ethernet bus.
-#  if defined(BOARD_RAK4631_WISMESH_ETH)
+#  if defined(BOARD_RAK4631_WISMESH_ETH) || defined(BOARD_RAK4631_USB)
             loraSpi.begin();
 #  else
             SPI.begin();
@@ -1564,7 +1704,7 @@ void setup() {
             useEthernet = true;
             Serial.println("[NET] Ethernet link up — Wi-Fi will be skipped");
         } else {
-#if defined(PYMC_ETHERNET_W5100S)
+#if defined(OPENHOP_ETHERNET_W5100S)
             // W5100S is the only network path on this nRF52 target. Keep the
             // transport initialized so loop() can detect a later cable insert
             // and retry DHCP, rather than permanently disabling Ethernet at boot.
@@ -1590,7 +1730,7 @@ void setup() {
         // Diagnostic mode (has_wifi == false): ignore the saved token
         // so we can probe the TCP server without re-authenticating.
         // Restore normal auth once Wi-Fi comes back.
-#if defined(PYMC_ETHERNET_W5100S)
+#if defined(OPENHOP_ETHERNET_W5100S)
         String token = wcfg.tcpToken;
 #else
         String token = BOARD.has_wifi ? wcfg.tcpToken : String();
@@ -1752,12 +1892,15 @@ void loop() {
     maybeResetAgc();
     if (BOARD.has_wifi) WifiManager::loop();
     EthernetManager::loop();
+    // Low-priority I2C telemetry runs only after radio IRQs and all host
+    // transports have been drained for this iteration.
+    StationG3Power::loop();
 
     // Lazy TCP + OTA start if STA or Ethernet came up after boot.
     bool netUp = WifiManager::isSTAConnected() || EthernetManager::hasIP();
     if (!tcpStarted && netUp) {
         const auto& wcfg = WifiManager::getConfig();
-#if defined(PYMC_ETHERNET_W5100S)
+#if defined(OPENHOP_ETHERNET_W5100S)
         String token = wcfg.tcpToken;
 #else
         String token = BOARD.has_wifi ? wcfg.tcpToken : String();
@@ -1768,7 +1911,7 @@ void loop() {
     }
     if (!otaStarted && netUp) {
         const auto& wcfg = WifiManager::getConfig();
-#if defined(PYMC_ETHERNET_W5100S)
+#if defined(OPENHOP_ETHERNET_W5100S)
         String token = wcfg.tcpToken;
 #else
         String token = BOARD.has_wifi ? wcfg.tcpToken : String();
